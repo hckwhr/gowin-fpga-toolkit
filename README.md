@@ -13,7 +13,8 @@ MCP 负责调用工具和读取实际报告；Skill 提供 RTL、CDC、约束、
 
 | 组件 | 路径 | 用途 |
 |---|---|---|
-| Gowin MCP 0.5.1 | [gowin-mcp/](gowin-mcp/) | Python 标准库实现，无第三方运行依赖 |
+| FPGA MCP 0.7.0 | [gowin-mcp/](gowin-mcp/) | Gowin 构建与通用只读检查，Python 标准库实现 |
+| Vivado Skill | [skills/vivado-fpga/](skills/vivado-fpga/) | XPR、XSim、XDC、时序与实现报告导出 |
 | Gowin / Verilog Skill | [skills/gowin-fpga/](skills/gowin-fpga/) | 可综合 RTL、资源推断、CDC、时序与验证指导 |
 | 引脚配置 Schema | [board-profile.schema.json](gowin-mcp/board-profile.schema.json) | 板卡修订、器件、证据和引脚属性描述 |
 | 示例板卡 Profile | [profiles/](gowin-mcp/profiles/) | Tang Mega 138K，SOM 30354 + Dock 31005，GW5AST-138C |
@@ -42,7 +43,40 @@ python --version
 python -m unittest discover -s gowin-mcp/tests -v
 ```
 
-### 1. 配置 MCP
+### 使用 Vivado 或独立仿真工程
+
+只需三个只读工具时，可以独立启动同一份服务。这样无需安装高云软件。
+在 Codex 中配置以下内容，替换为实际工具路径和允许访问的工程目录。
+
+```toml
+[mcp_servers.fpga_verification]
+command = "python"
+args = ["C:/tools/gowin-fpga-toolkit/gowin-mcp/server.py", "--verification-only"]
+
+[mcp_servers.fpga_verification.env]
+FPGA_ALLOWED_ROOTS = "F:/FPGA/projects"
+```
+
+只读模式仅注册并接受下表中的三种调用。`FPGA_ALLOWED_ROOTS` 支持用英文分号分隔的
+绝对路径。每次给出具体工程的绝对 `workspace_dir`，文件路径可以相对于它填写。
+默认完整模式也提供这三个工具，未设置 `FPGA_ALLOWED_ROOTS` 时沿用 `GOWIN_ALLOWED_ROOTS`。
+
+| 工具 | 其他参数和作用 |
+|---|---|
+| `vivado_inspect_project` | `project_file` 指定 .xpr，列出器件、各文件集顶层、XDC 和路径状态 |
+| `fpga_simulation_evidence` | `log_path`、`input_files`、`pass_marker` 和实测 `exit_code`，检查 XSim 等仿真日志 |
+| `vivado_timing_summary` | `report_path` 指定英文 .rpt 或 .txt，读取 Design Timing Summary 中的建立、保持和脉宽指标 |
+
+工程外的引用标为 external，未知变量标为 unresolved。XPR 清单最多展示 500 条文件记录。
+工程与时序文件各限 32 MiB，单次仿真日志限 16 MiB。时序表缺列、拼接或版本格式不同
+需要人工复核。即使表内未见违例，也要核对设计阶段、布线、约束覆盖和报告对应的构建。
+
+安装 [Vivado Skill](skills/vivado-fpga/SKILL.md) 时复制整个 `skills/vivado-fpga` 目录。
+其中的 [Tcl 脚本](skills/vivado-fpga/scripts/export_reports.tcl) 可在已打开实现设计的
+Vivado 控制台中导出 11 份报告。只读 MCP 不会启动 Vivado、执行 Tcl 或写入板卡。
+本次适配使用离线样例和模拟 Tcl 命令验证，尚未在真实 Vivado 环境运行。
+
+### 1. 配置 Gowin 完整模式
 
 将以下内容合并到客户端的 MCP 配置中。所有路径均为示例，替换为自己的实际路径。
 若 GUI 客户端找不到 `python`，将 `command` 改成 Python 可执行文件的绝对路径。
@@ -108,6 +142,7 @@ Skill 的入口是 [SKILL.md](skills/gowin-fpga/SKILL.md)，参考资料按需�
 
 - [Verilog/SystemVerilog 编码规范](skills/gowin-fpga/references/verilog-coding-style.md)：赋值、位宽、符号、FSM、复位与 RAM/DSP 推断。
 - [事务与验证契约](skills/gowin-fpga/references/contract-verification.md)：握手边沿、事件归属、同步 RAM、共享算力与负向测试。
+- [验证证据与外部技能适配](skills/gowin-fpga/references/verification-evidence.md)：精确仿真标记、参考模型、CDC 证明边界、四类时序检查，以及三套外部资料的采用/拒绝清单。
 - [开发流程](skills/gowin-fpga/references/development-workflow.md)：从工程与板卡确认到综合、布线和交付证据。
 - [报告驱动优化](skills/gowin-fpga/references/report-driven-rtl.md)：实测资源、关键路径和有归因的实验。
 - [Tcl/MCP](skills/gowin-fpga/references/tcl-and-mcp.md)：固定构建、任务状态与引脚计划。
@@ -125,8 +160,9 @@ Skill 不是 Verilog 编译器；它指导 AI 使用现有工程与工具，不�
 | `gowin_build_status` | 按 ID 读取持久状态、心跳、日志和产物 |
 | `gowin_build_project` | 兼容等待接口；等待超时不会终止构建 |
 | `gowin_diagnose_log` | 精确统计错误/警告及未布通数量，保留原始行号 |
+| `gowin_simulation_evidence` | 只读评估单次仿真日志的精确标记、错误、重复结果、时效及哈希 |
 | `gowin_read_report` | 有长度上限地读取工程内文本报告 |
-| `gowin_timing_summary` | 解析时钟、Setup/Hold、TNS、Fmax、路径和覆盖情况 |
+| `gowin_timing_summary` | 解析四类时序、TNS、Fmax、路径和覆盖情况，显式声明验收范围 |
 | `gowin_pin_audit` | 对照 CST 与最终引脚报告，检查冲突、漏约束和自动分配 |
 | `gowin_plan_pins` | 根据指定板卡 Profile 生成引脚方案，不修改工程 |
 | `gowin_apply_pin_plan` | 默认预览；显式应用时校验方案 ID、备份并原子替换 CST |
@@ -179,9 +215,29 @@ MCP 管理的构建；外部 GUI/CLI 构建不在锁的管理范围内，启动�
 仅有 `0 unrouted nets`、退出码 0 或旧 `.fs` 都不够。
 
 构建成功也不代表时序验收通过。缺失的时序计数或 slack 保持 `null`，
-部分报告不能默认当作零违例；需检查实际 Setup/Hold 和时钟覆盖。
+部分报告不能默认当作零违例；需检查项目要求的时序类型和时钟覆盖。
 `timing_clean` 是解析器对报告与显式时钟覆盖的检查结果，并非形式化的全路径约束证明。
 后续覆盖输出或修改输入会使旧状态失效，文本归档仍保留。
+
+### 仿真与四类时序检查（0.6）
+
+`gowin_simulation_evidence` 接受工程内的单次仿真日志、完整一行的
+`pass_marker` 及调用方记录的 `exit_code`。常见错误、断言失败、超时、重复
+终止标记、缺少退出码或输入时间晚于日志都不能得到 `pass-marker-observed`。
+最多读取 16 MiB，超限直接拒绝；输出包含首错行号、精确计数和日志 SHA256。
+该工具不启动仿真，不验证日志与源码归属，`regression_accepted` 始终为 false。
+整套回归仍由原有脚本运行，并核对测试清单、退出结果和本次输入。
+
+`gowin_timing_summary` 的默认 `required_checks=["setup","hold"]` 保留旧调用
+语义；需要四类审查时显式传入 `["setup","hold","recovery","removal"]`。
+所有解析到的负 slack 或正违例计数都会阻止接受，包括未列入默认范围的恢复/
+移除检查。`checks` 区分全局违例数与报告列出的路径数，缺失全局计数保持 null。
+某些 Gowin 报告只有恢复/移除的最差路径，没有全局计数，此时严格状态为
+incomplete，不能把样本中没有负值写成全设计零违例。四类齐全且满足现有
+覆盖检查才会给出 `four_checks_met=true`；项目自身余量要求仍须另行核对。
+
+升级后重启 MCP 连接才能加载新接口；现有后台构建不应因此被停止或重跑。
+配置、固定构建操作、并发锁及引脚两阶段应用规则不变。
 
 ## 引脚计划
 
@@ -201,9 +257,10 @@ $env:PYTHONDONTWRITEBYTECODE = '1'
 python -m unittest discover -s gowin-mcp/tests -v
 ```
 
-当前含 **39 项**单元/协议测试：保留原 35 项，新增 4 项显式配置与拒绝越界测试。
+当前含 **65 项**单元和协议测试，保留原 39 项，新增 18 项验证证据测试和 8 项跨工程与 Vivado 测试。
 覆盖异步任务、跨进程状态恢复、独占锁、超时不杀任务、报告归档、输入/输出失效、
-缺失时序证据、零未布通假成功、引脚计划和 stdio 返回编码。
+缺失时序证据、零未布通假成功、引脚计划和 stdio 返回编码，以及错误后的假 PASS、
+缺失/重复终止标记、日志越界/超限、编码、过期证据与恢复/移除违例。
 测试使用临时工程、模拟进程和合成报告，不要求安装 Gowin，也不证明硬件行为。
 
 [live_smoke](gowin-mcp/tests/fixtures/live_smoke/) 是特定器件/引脚的小工程示例，

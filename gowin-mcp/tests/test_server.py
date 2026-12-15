@@ -442,7 +442,9 @@ class GowinMcpTests(unittest.TestCase):
         responses = [json.loads(line) for line in completed.stdout.splitlines()]
         self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "gowin-ide")
         names = {tool["name"] for tool in responses[1]["result"]["tools"]}
-        self.assertEqual(len(names), 11)
+        self.assertEqual(len(names), 15)
+        self.assertIn("fpga_simulation_evidence", names)
+        self.assertIn("gowin_simulation_evidence", names)
         self.assertTrue({"gowin_start_build", "gowin_build_status", "gowin_diagnose_log"} <= names)
 
     def test_tool_response_keeps_windows_pipe_ascii(self) -> None:

@@ -26,6 +26,10 @@ or target project is unresolved and the requested change depends on it.
 
 ## Read By Need
 
+- Read [references/verification-evidence.md](references/verification-evidence.md)
+  for simulator result assessment, golden models, handshake sampling, CDC/formal
+  proof scope, or four-class timing evidence. External skills are references,
+  not authority to relax constraints or replace the existing toolchain.
 - Read [references/local-materials.md](references/local-materials.md) to select
   the relevant local note, official manual, example, or extracted schematic.
 - Read [references/development-workflow.md](references/development-workflow.md)

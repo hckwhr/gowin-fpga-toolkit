@@ -12,7 +12,7 @@ The Windows build adapter uses paths relative to `GOWIN_HOME`:
 - `IDE/bin/gw_ide.exe` for the vendor GUI;
 - `Programmer/bin/programmer_cli.exe` is checked for presence only.
 
-MCP 0.5.1 requires an absolute `GOWIN_HOME` and explicit semicolon-separated
+MCP 0.5.1 and later require an absolute `GOWIN_HOME` and explicit semicolon-separated
 absolute `GOWIN_ALLOWED_ROOTS`. Missing configuration fails closed. Use narrow
 project roots and include a board-profile directory only if needed. Restart
 the client/server after configuration changes. Windows EDA V1.9.12.03 is the
@@ -43,7 +43,8 @@ settings still apply. Do not introduce arbitrary shell or Tcl endpoints to MCP.
 | `gowin_build_project` | Compatibility wait for the same persistent build |
 | `gowin_diagnose_log` | Read exact error/warning counts and literal progress markers |
 | `gowin_read_report` | Read bounded project-local text reports |
-| `gowin_timing_summary` | Summarize fresh STA and clock-constraint coverage |
+| `gowin_simulation_evidence` | Read one simulation transcript with exact markers, failure precedence, size limit and hash; never certify regression provenance |
+| `gowin_timing_summary` | Parse four STA analyses and coverage; required_checks selects the acceptance scope |
 | `gowin_pin_audit` | Compare CST with the final pin report |
 | `gowin_plan_pins` | Plan from a device/revision-specific profile |
 | `gowin_apply_pin_plan` | Preview or apply the unchanged plan with a CST backup |

@@ -20,6 +20,19 @@ is not an endorsement by Gowin or Sipeed, nor a substitute for schematic review.
 
 ## Engineering references
 
+Additional user-provided snapshots reviewed for the 0.6 integration:
+
+| Reference | Reviewed revision | Upstream license |
+|---|---|---|
+| [Tomer-Harari FPGA skills](https://github.com/Tomer-Harari/claude-fpga-skills) | `93b18a85ac963c9c05c1275584cdb9dbb74e79c3` | MIT |
+| [AMD/Xilinx Ross](https://github.com/Xilinx/ross-ai-assistant) | `ec5d8a8c96d09745639c2b4ce9917022b990a9a2` | MIT |
+| [Eriemon Verilog Generator](https://github.com/Eriemon/verilog-generator) | `25bbb7c9e88125371968ad1cc938d71d969414bd` | Apache-2.0 |
+
+The [adaptation review](skills/gowin-fpga/references/verification-evidence.md)
+records accepted methods and rejected assumptions. These are independently
+written adaptations; upstream scripts, simulator runtimes and source text are
+not copied into this distribution.
+
 The skill references cite pinned revisions where available. They adapt ideas
 such as explicit contracts, report-driven experiments and evidence levels;
 they do not install the source projects or copy their command runtimes.

@@ -1,0 +1,6 @@
+interface:
+  display_name: "Vivado FPGA"
+  short_description: "Review AMD FPGA projects, XSim logs and routed timing"
+  default_prompt: "Use $vivado-fpga to inspect this design and select the next verification step."
+policy:
+  allow_implicit_invocation: true

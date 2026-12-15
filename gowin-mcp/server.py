@@ -24,7 +24,10 @@ from typing import Any
 
 
 SERVER_NAME = "gowin-ide"
-SERVER_VERSION = "0.5.1"
+SERVER_VERSION = "0.7.0"
+VERIFICATION_ONLY = "--verification-only" in sys.argv[1:]
+if VERIFICATION_ONLY:
+    SERVER_NAME = "fpga-verification"
 REPORT_SUFFIXES = {
     ".html",
     ".json",
@@ -35,6 +38,8 @@ REPORT_SUFFIXES = {
 }
 MAX_TOOL_TEXT = 200_000
 MAX_PROFILE_BYTES = 1_000_000
+MAX_SIMULATION_LOG_BYTES = 16 * 1024 * 1024
+TIMING_CHECKS = ("setup", "hold", "recovery", "removal")
 SAFE_IO_ATTRIBUTES = {
     "BANK_VCCIO",
     "DIFF_RESISTOR",
@@ -50,7 +55,45 @@ SAFE_IO_ATTRIBUTES = {
 }
 
 
-TOOLS = [
+VERIFICATION_TOOLS = [
+    {
+        "name": "vivado_inspect_project",
+        "description": "Inspect a Vivado .xpr offline. List declared part, filesets, tops, constraints and missing or unresolved paths. Does not execute project code or open Vivado.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"workspace_dir": {"type": "string"}, "project_file": {"type": "string"}},
+            "required": ["workspace_dir", "project_file"], "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vivado_timing_summary",
+        "description": "Read an English Vivado report_timing_summary text report. Extract design state, setup, hold and pulse width metrics. No route, coverage or signoff inference.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"workspace_dir": {"type": "string"}, "report_path": {"type": "string"}},
+            "required": ["workspace_dir", "report_path"], "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fpga_simulation_evidence",
+        "description": "Vendor-neutral, read-only test transcript assessment. Supports arbitrary FPGA workspaces without a .gprj or Gowin installation. Explicit inputs provide only a timestamp check, never proof that the test ran against them. Does not launch any vendor tool.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "log_path": {"type": "string"},
+                "input_files": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                                "maxItems": 512, "uniqueItems": True},
+                "pass_marker": {"type": "string", "minLength": 1, "maxLength": 512},
+                "exit_code": {"type": "integer"},
+            },
+            "required": ["workspace_dir", "log_path", "input_files", "pass_marker"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+TOOLS = VERIFICATION_TOOLS + [
     {
         "name": "gowin_start_build",
         "description": "Start one persistent, nonblocking fixed Gowin build. Returns a build_id for status polling; never programs hardware. Optional place_option/route_option are the only build settings accepted; they are checked against the tool's cmd.do and fresh reports are archived per build_id. A budget overrun warns but does not kill routing.",
@@ -84,6 +127,21 @@ TOOLS = [
                 "max_messages": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
             },
             "required": ["project_file"], "additionalProperties": False,
+        },
+    },
+    {
+        "name": "gowin_simulation_evidence",
+        "description": "Read one test transcript inside the selected project. Require an exact whole-line success marker, reject recognized failures and ambiguous repeats, and report bounded evidence with a hash. Does not execute simulation or certify source/run provenance.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_file": {"type": "string"},
+                "log_path": {"type": "string"},
+                "pass_marker": {"type": "string", "minLength": 1, "maxLength": 512},
+                "exit_code": {"type": "integer"},
+            },
+            "required": ["project_file", "log_path", "pass_marker"],
+            "additionalProperties": False,
         },
     },
     {
@@ -131,12 +189,15 @@ TOOLS = [
     },
     {
         "name": "gowin_timing_summary",
-        "description": "Parse the newest Gowin timing report into clocks, violations, TNS, worst paths, constraint coverage, and a bounded timing status.",
+        "description": "Parse setup, hold, recovery and removal evidence, clocks and coverage. required_checks defaults to setup/hold for compatibility; request all four for strict review. Missing counts remain unknown. Any reported negative check blocks acceptance.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_file": {"type": "string"},
                 "max_paths": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10},
+                "required_checks": {"type": "array", "minItems": 2, "uniqueItems": True,
+                                    "items": {"type": "string", "enum": list(TIMING_CHECKS)},
+                                    "default": ["setup", "hold"]},
             },
             "required": ["project_file"],
             "additionalProperties": False,
@@ -191,6 +252,10 @@ TOOLS = [
 ]
 
 
+if VERIFICATION_ONLY:
+    TOOLS = VERIFICATION_TOOLS
+
+
 def _gowin_home() -> Path:
     configured = os.environ.get("GOWIN_HOME", "").strip()
     if not configured or not Path(configured).is_absolute():
@@ -219,7 +284,10 @@ def _sha256(path: Path) -> str:
 
 
 def _read_text(path: Path) -> tuple[str, str]:
-    raw = path.read_bytes()
+    return _decode_text(path.read_bytes())
+
+
+def _decode_text(raw: bytes) -> tuple[str, str]:
     if raw.startswith(b"\xef\xbb\xbf"):
         return raw.decode("utf-8-sig"), "utf-8-sig"
     for encoding in ("utf-8", "gb18030"):
@@ -842,7 +910,7 @@ def _clock_name_from_sdc(command: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
-def _timing_paths(table: dict[str, Any] | None, limit: int) -> list[dict[str, Any]]:
+def _timing_paths(table: dict[str, Any] | None) -> list[dict[str, Any]]:
     paths = []
     for record in _table_records(table):
         paths.append(
@@ -859,7 +927,7 @@ def _timing_paths(table: dict[str, Any] | None, limit: int) -> list[dict[str, An
             }
         )
     paths.sort(key=lambda item: float("inf") if item["slack_ns"] is None else item["slack_ns"])
-    return paths[:limit]
+    return paths
 
 
 def _timing_path_table(tables: list[dict[str, Any]], analysis: str) -> dict[str, Any] | None:
@@ -917,11 +985,42 @@ def _command_table(tables: list[dict[str, Any]], command: str) -> dict[str, Any]
     return next((table for table in tables if re.search(rf"\b{re.escape(command)}\b", table["heading"])), None)
 
 
-def gowin_timing_summary(project_file: str, max_paths: int = 10) -> dict[str, Any]:
+def _timing_check_evidence(paths: list[dict[str, Any]], sta: dict[str, str],
+                           analysis: str) -> dict[str, Any]:
+    # Assess every printed row before limiting the response. Printed paths
+    # are a sample, not a whole-design violated-endpoint count.
+    count = _number(sta.get(f"numbers_of_{analysis}_violated_endpoints"), integer=True)
+    slacks = [path["slack_ns"] for path in paths if path["slack_ns"] is not None]
+    worst = min(slacks, default=None)
+    missing = []
+    if count is None or count < 0:
+        missing.append(f"{analysis}_violated_endpoints")
+    if worst is None:
+        missing.append(f"worst_{analysis}_slack_ns")
+    if len(slacks) != len(paths):
+        missing.append(f"{analysis}_path_slacks")
+    violated = (count is not None and count > 0) or any(slack < 0 for slack in slacks)
+    return {
+        "violated_endpoints": count,
+        "worst_slack_ns": worst,
+        "reported_paths": len(paths),
+        "reported_violating_paths": sum(slack < 0 for slack in slacks),
+        "missing_data": missing,
+        "status": "violated" if violated else "incomplete" if missing else "met",
+    }
+
+
+def gowin_timing_summary(project_file: str, max_paths: int = 10,
+                         required_checks: list[str] | None = None) -> dict[str, Any]:
     project = _validate_project(project_file)
     max_paths = int(max_paths)
     if not 1 <= max_paths <= 100:
         raise ValueError("max_paths must be between 1 and 100")
+    required_checks = ["setup", "hold"] if required_checks is None else required_checks
+    if (not isinstance(required_checks, list) or "setup" not in required_checks or "hold" not in required_checks
+            or any(check not in TIMING_CHECKS for check in required_checks)
+            or len(set(required_checks)) != len(required_checks)):
+        raise ValueError("required_checks must include setup and hold, optionally recovery and removal, without duplicates")
     report = _latest_report(project, ("*_tr_content.html",))
     if report is None:
         report = _latest_report(project, ("*.tr.html",))
@@ -972,8 +1071,8 @@ def gowin_timing_summary(project_file: str, max_paths: int = 10) -> dict[str, An
             }
         )
 
-    setup_paths = _timing_paths(_timing_path_table(tables, "setup"), max_paths)
-    hold_paths = _timing_paths(_timing_path_table(tables, "hold"), max_paths)
+    paths = {name: _timing_paths(_timing_path_table(tables, name)) for name in TIMING_CHECKS}
+    checks = {name: _timing_check_evidence(paths[name], sta, name) for name in TIMING_CHECKS}
     constraint_records = _table_records(_find_table(tables, "Timing Constraints Report"))
     constraints = [
         {
@@ -991,34 +1090,24 @@ def gowin_timing_summary(project_file: str, max_paths: int = 10) -> dict[str, An
     }
     coverage_gaps = [clock["name"] for clock in clocks if clock["name"] and clock["name"] not in explicit_clocks]
 
-    setup_violations = _number(sta.get("numbers_of_setup_violated_endpoints"), integer=True)
-    hold_violations = _number(sta.get("numbers_of_hold_violated_endpoints"), integer=True)
+    setup_violations = checks["setup"]["violated_endpoints"]
+    hold_violations = checks["hold"]["violated_endpoints"]
     paths_analyzed = _number(sta.get("numbers_of_paths_analyzed"), integer=True)
     endpoints_analyzed = _number(sta.get("numbers_of_endpoints_analyzed"), integer=True)
-    worst_setup = setup_paths[0]["slack_ns"] if setup_paths else None
-    worst_hold = hold_paths[0]["slack_ns"] if hold_paths else None
+    worst_setup = checks["setup"]["worst_slack_ns"]
+    worst_hold = checks["hold"]["worst_slack_ns"]
     # Missing report fields are unknown, never zero violations. A wrapper or
     # partial report must not turn into a timing pass just because clocks exist.
-    missing_timing_data = [name for name, value in (
-        ("setup_violated_endpoints", setup_violations),
-        ("hold_violated_endpoints", hold_violations),
-    ) if value is None or value < 0]
+    missing_timing_data = [field for name in required_checks for field in checks[name]["missing_data"]]
     missing_timing_data.extend(name for name, value in (
         ("paths_analyzed", paths_analyzed), ("endpoints_analyzed", endpoints_analyzed),
     ) if value is None or value <= 0)
-    missing_timing_data.extend(name for name, value in (
-        ("worst_setup_slack_ns", worst_setup), ("worst_hold_slack_ns", worst_hold),
-    ) if value is None)
     if any(clock["period_ns"] is None or clock["period_ns"] <= 0 for clock in clocks):
         missing_timing_data.append("clock_periods")
-    all_slacks = [
-        path["slack_ns"]
-        for path in [*setup_paths, *hold_paths]
-        if path["slack_ns"] is not None
-    ]
-    violated = any(value is not None and value > 0 for value in (setup_violations, hold_violations))
-    violated = violated or any(slack < 0 for slack in all_slacks)
+    violated = any(check["status"] == "violated" for check in checks.values())
     violated = violated or any(item["tns_ns"] is not None and item["tns_ns"] < 0 for item in tns)
+    violated = violated or any(item["violated_endpoints"] is not None
+                               and item["violated_endpoints"] > 0 for item in tns)
     stale = _stale_evidence(project, report)
     if stale:
         status = "stale"
@@ -1037,11 +1126,16 @@ def gowin_timing_summary(project_file: str, max_paths: int = 10) -> dict[str, An
         "project_file": str(project),
         "report_path": str(report),
         "report_modified_epoch": report.stat().st_mtime,
+        "report_sha256": _sha256(report),
         "source_newer_than_report": stale,
         "status": status,
         "timing_constraints_met": not stale and not violated and bool(clocks) and not missing_timing_data,
         "timing_clean": status == "met",
         "missing_timing_data": missing_timing_data,
+        "required_checks": required_checks,
+        "checks": checks,
+        "four_checks_complete": all(not check["missing_data"] for check in checks.values()),
+        "four_checks_met": status == "met" and all(check["status"] == "met" for check in checks.values()),
         "sta": {
             "setup_delay_model": sta.get("setup_delay_model", ""),
             "hold_delay_model": sta.get("hold_delay_model", ""),
@@ -1049,13 +1143,17 @@ def gowin_timing_summary(project_file: str, max_paths: int = 10) -> dict[str, An
             "endpoints_analyzed": endpoints_analyzed,
             "setup_violated_endpoints": setup_violations,
             "hold_violated_endpoints": hold_violations,
+            "recovery_violated_endpoints": checks["recovery"]["violated_endpoints"],
+            "removal_violated_endpoints": checks["removal"]["violated_endpoints"],
         },
         "worst_setup_slack_ns": worst_setup,
         "worst_hold_slack_ns": worst_hold,
+        "worst_recovery_slack_ns": checks["recovery"]["worst_slack_ns"],
+        "worst_removal_slack_ns": checks["removal"]["worst_slack_ns"],
         "clocks": clocks,
         "max_frequency": fmax,
         "total_negative_slack": tns,
-        "worst_paths": {"setup": setup_paths, "hold": hold_paths},
+        "worst_paths": {name: rows[:max_paths] for name, rows in paths.items()},
         "setup_clusters": _setup_clusters(report),
         # Present only when the SDC asks for them (SUG940 5.5.2/5.5.3):
         #   report_high_fanout_nets -max_nets N [-min_fanout F]
@@ -1068,7 +1166,7 @@ def gowin_timing_summary(project_file: str, max_paths: int = 10) -> dict[str, An
             {"grid": record.get("grid_loc", ""),
              "congestion_percent": _number(str(record.get("route_congestions", "")).rstrip("%"))}
             for record in _table_records(_command_table(tables, "report_route_congestion"))],
-        "setup_paths_reported": len(_table_records(_timing_path_table(tables, "setup"))),
+        "setup_paths_reported": len(paths["setup"]),
         "constraints": constraints,
         "explicitly_constrained_clocks": sorted(explicit_clocks),
         "clocks_without_explicit_sdc": coverage_gaps,
@@ -1599,6 +1697,269 @@ def gowin_apply_pin_plan(
     return result
 
 
+_SIM_FAILURE = re.compile(
+    r"^(?:\*\*\s*)?(?:fatal|error|failure|fail(?:ed)?|timeout|test_fail(?:ed)?)\b"
+    r"|^\[(?:fail|error|fatal)\]"
+    r"|^Traceback \(most recent call last\)"
+    r"|^.*\b(?:assertion failed|simulation timed out)\b", re.IGNORECASE)
+_SIM_ERROR_SUMMARY = re.compile(r"\b(?:errors|failures|failed|fail)\s*[:=]\s*0*[1-9]\d*\b", re.IGNORECASE)
+
+
+def gowin_simulation_evidence(project_file: str, log_path: str, pass_marker: str,
+                              exit_code: int | None = None) -> dict[str, Any]:
+    """Gowin adapter for the shared, read-only transcript assessor."""
+    project = _validate_project(project_file)
+    inputs = [project, *[path for path in _project_files(project) if path.is_file()]]
+    result = _simulation_evidence(project.parent, inputs, log_path, pass_marker, exit_code)
+    result["project_file"] = str(project)
+    return result
+
+
+def _verification_workspace(workspace_dir: str) -> Path:
+    fallback = "" if VERIFICATION_ONLY else os.environ.get("GOWIN_ALLOWED_ROOTS", "")
+    configured = os.environ.get("FPGA_ALLOWED_ROOTS", fallback)
+    roots = [Path(item.strip()) for item in configured.split(";") if item.strip()]
+    if not roots or any(not root.is_absolute() for root in roots):
+        raise ValueError("Set FPGA_ALLOWED_ROOTS to absolute workspace directories")
+    root = Path(workspace_dir)
+    if not root.is_absolute():
+        raise ValueError("workspace_dir must be an absolute path")
+    root = root.resolve()
+    if not any(_is_within(root, allowed.resolve()) for allowed in roots):
+        raise PermissionError("workspace_dir is outside the configured verification roots")
+    if not root.is_dir():
+        raise FileNotFoundError("workspace_dir must exist")
+    return root
+
+
+def _workspace_file(root: Path, name: str) -> Path:
+    path = (root / name).resolve()
+    if not _is_within(path, root):
+        raise PermissionError("file must stay inside workspace_dir")
+    if not path.is_file():
+        raise FileNotFoundError(f"file not found: {path}")
+    return path
+
+
+def _vivado_snapshot(root: Path, name: str, suffixes: set[str]) -> tuple[Path, bytes]:
+    path = _workspace_file(root, name)
+    if path.suffix.lower() not in suffixes:
+        raise ValueError(f"expected one of {sorted(suffixes)}")
+    before = path.stat()
+    with path.open("rb") as stream:
+        data = stream.read(32 * 1024 * 1024 + 1)
+    if len(data) > 32 * 1024 * 1024:
+        raise ValueError("file exceeds 32 MiB")
+    after = path.stat()
+    if before.st_mtime_ns != after.st_mtime_ns or before.st_size != len(data) or len(data) != after.st_size:
+        raise ValueError("file changed during read")
+    return path, data
+
+
+def vivado_inspect_project(workspace_dir: str, project_file: str) -> dict[str, Any]:
+    root = _verification_workspace(workspace_dir)
+    project, data = _vivado_snapshot(root, project_file, {".xpr"})
+    xml = ET.fromstring(data)
+    if xml.tag != "Project" or xml.find("FileSets") is None:
+        raise ValueError("expected Vivado Project XML with FileSets")
+    config = {opt.get("Name"): opt.get("Val") for opt in xml.findall("./Configuration/Option")}
+    directories = {"$PPRDIR": project.parent, "$PSRCDIR": project.with_suffix(".srcs"),
+                   "$PGENDIR": project.with_suffix(".gen")}
+    sets, files = [], []
+    counts = Counter()
+    for group in xml.findall("./FileSets/FileSet"):
+        name = group.get("Name")
+        options = {opt.get("Name"): opt.get("Val") for opt in group.findall("./Config/Option")}
+        sets.append({"name": name, "type": group.get("Type"), "top": options.get("TopModule"),
+                     "source_set": options.get("SrcSet"), "file_count": len(group.findall("File"))})
+        for item in group.findall("File"):
+            raw = item.get("Path", "").replace("\\", "/")
+            token, _, tail = raw.partition("/")
+            state = "unresolved"
+            if raw and ("$" not in raw or (token in directories and "$" not in tail)):
+                path = (directories[token] / tail if token in directories else project.parent / raw).resolve()
+                if _is_within(path, root):
+                    state = "present" if path.is_file() else "missing"
+                else:
+                    state = "external"
+            counts[state] += 1
+            if len(files) < 500:
+                attrs = item.findall("./FileInfo/Attr")
+                files.append({"fileset": name, "path": raw[:1024], "state": state,
+                              "used_in": [a.get("Val") for a in attrs if a.get("Name") == "UsedIn"],
+                              "constraint": raw.lower().endswith(".xdc")})
+    return {"project_file": str(project), "sha256": hashlib.sha256(data).hexdigest(),
+            "part": config.get("Part"), "board_part": config.get("BoardPart"),
+            "filesets": sets, "files": files, "counts": dict(counts),
+            "files_truncated": sum(counts.values()) > len(files),
+            "scope": "Declared XML entries only. Verify active sets, generated IP and compile order in Vivado."}
+
+
+
+def vivado_timing_summary(workspace_dir: str, report_path: str) -> dict[str, Any]:
+    """Read only the design-wide row, never a per-clock or per-path table."""
+    path, raw = _vivado_snapshot(_verification_workspace(workspace_dir), report_path, {".rpt", ".txt"})
+    body, encoding = _decode_text(raw)
+    lines = body.splitlines()
+    states = [match[1].strip() for line in lines
+              if (match := re.match(r"^\s*\|?\s*Design State\s*:\s*([^|]+)", line, re.I))]
+    headings = [i for i, line in enumerate(lines)
+                if re.fullmatch(r"\s*\|?\s*(?:\d+\.?\s+)?Design Timing Summary\s*\|?\s*", line, re.I)]
+    result = {"report_path": str(path), "sha256": hashlib.sha256(raw).hexdigest(),
+              "encoding": encoding, "design_state": states[0] if len(states) == 1 else None,
+              "status": "incomplete", "metrics": {}, "signoff_verified": False,
+              "scope": "Design Timing Summary only. Check route status, constraints, CDC and run identity separately."}
+    if len(headings) > 1 or len(states) > 1:
+        return {**result, "status": "ambiguous"}
+    if not headings or "\ufffd" in body or "\x00" in body:
+        return result
+    labels = ("WNS(ns) TNS(ns) TNS Failing Endpoints TNS Total Endpoints "
+              "WHS(ns) THS(ns) THS Failing Endpoints THS Total Endpoints")
+    pulse = " WPWS(ns) TPWS(ns) TPWS Failing Endpoints TPWS Total Endpoints"
+    start = headings[0] + 1
+    for index in range(start, min(start + 10, len(lines))):
+        header = " ".join(lines[index].split())
+        if header in (labels, labels + pulse):
+            break
+    else:
+        return result
+    row = index + 1
+    while row < len(lines) and row <= index + 4 and not lines[row].strip(" -\t"):
+        row += 1
+    if row >= len(lines) or row > index + 4:
+        return result
+    values = lines[row].split()
+    if len(values) != (12 if header == labels + pulse else 8):
+        return result
+    result["line"] = row + 1
+    missing = []
+    violated = False
+    for i, check in enumerate(("setup", "hold", "pulse_width")):
+        cells = values[i * 4:i * 4 + 4]
+        if not cells:
+            missing.append(check)
+            continue
+        worst, total = [float(v) if re.fullmatch(r"[+-]?\d{1,12}(?:\.\d+)?", v) else None for v in cells[:2]]
+        failed, endpoints = [int(v) if re.fullmatch(r"\d{1,15}", v) else None for v in cells[2:]]
+        result["metrics"][check] = {"worst_slack_ns": worst, "total_negative_slack_ns": total,
+                                    "failing_endpoints": failed, "total_endpoints": endpoints}
+        if any(v is None for v in (worst, total, failed, endpoints)) or not endpoints or total > 0:
+            missing.append(check)
+        if (worst is not None and worst < 0) or (total is not None and total < 0) or failed:
+            violated = True
+    result["missing_or_invalid"] = missing
+    if violated or "timing constraints are not met" in body.lower():
+        result["status"] = "violated"
+    elif not missing:
+        result["status"] = "no-violations-in-summary"
+    return result
+
+
+
+def fpga_simulation_evidence(workspace_dir: str, log_path: str, input_files: list[str],
+                             pass_marker: str, exit_code: int | None = None) -> dict[str, Any]:
+    """Vendor-neutral entry: no EDA executable, device, pin map or project parser."""
+    root = _verification_workspace(workspace_dir)
+    if (not isinstance(input_files, list) or not 1 <= len(input_files) <= 512
+            or any(not isinstance(item, str) or not item.strip() for item in input_files)):
+        raise ValueError("input_files must contain 1 to 512 explicit file paths")
+    inputs = []
+    for item in input_files:
+        path = _workspace_file(root, item)
+        if path in inputs:
+            raise ValueError("input_files contains duplicate resolved paths")
+        inputs.append(path)
+    return _simulation_evidence(root, inputs, log_path, pass_marker, exit_code)
+
+
+def _simulation_evidence(workspace: Path, inputs: list[Path], log_path: str,
+                         pass_marker: str, exit_code: int | None) -> dict[str, Any]:
+    if (not isinstance(pass_marker, str) or not pass_marker.strip()
+            or len(pass_marker) > 512 or any(char in pass_marker for char in "\r\n\x00")):
+        raise ValueError("pass_marker must be one nonempty line of at most 512 characters")
+    if exit_code is not None and type(exit_code) is not int:
+        raise ValueError("exit_code must be an integer supplied from the completed process")
+    log = (workspace / log_path).resolve()
+    if not _is_within(log, workspace):
+        raise PermissionError("log_path must stay inside workspace_dir")
+    if log.suffix.lower() not in {".log", ".txt", ".out"} and log.name != "transcript":
+        raise ValueError("expected .log, .txt, .out or transcript")
+    if not log.is_file():
+        raise FileNotFoundError(f"simulation log not found: {log}")
+    if log in inputs:
+        raise ValueError("a transcript cannot serve as its own input")
+    before = log.stat()
+    # Bounded reading even if a running simulator grows the file after stat().
+    with log.open("rb") as stream:
+        raw = stream.read(MAX_SIMULATION_LOG_BYTES + 1)
+    if len(raw) > MAX_SIMULATION_LOG_BYTES:
+        raise ValueError("simulation log exceeds 16 MiB; no partial-log acceptance is allowed")
+    after = log.stat()
+    changed = (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
+    transcript, encoding = _decode_text(raw)
+    failure_count = 0
+    failures = []
+    pass_count = 0
+    pass_lines = []
+    for line_number, line in enumerate(transcript.splitlines(), 1):
+        # ModelSim prefixes simulator output with '# '; do not strip arbitrary
+        # command text, timestamps, or substrings that could manufacture PASS.
+        normalized = line.strip()
+        if normalized.startswith("# "):
+            normalized = normalized[2:].strip()
+        if normalized == pass_marker.strip():
+            pass_count += 1
+            if len(pass_lines) < 20:
+                pass_lines.append(line_number)
+        zero_summary = bool(re.fullmatch(r"(?:Errors|Failures|Failed):\s*0(?:,\s*Warnings:\s*\d+)?",
+                                        normalized, re.IGNORECASE))
+        if ((not zero_summary and _SIM_FAILURE.search(normalized))
+                or _SIM_ERROR_SUMMARY.search(normalized)):
+            failure_count += 1
+            if len(failures) < 20:
+                failures.append({"line": line_number, "text": line[:1000]})
+    stale = after.st_mtime_ns < max(path.stat().st_mtime_ns for path in inputs)
+    reasons = []
+    if failure_count:
+        reasons.append("recognized_failure_diagnostic")
+    if exit_code is not None and exit_code != 0:
+        reasons.append("nonzero_caller_exit_code")
+    if changed:
+        reasons.append("log_changed_during_read")
+    if stale:
+        reasons.append("listed_input_newer_than_log")
+    if pass_count == 0:
+        reasons.append("exact_pass_marker_missing")
+    elif pass_count > 1:
+        reasons.append("repeated_pass_marker_requires_separate_run_logs")
+    if exit_code is None:
+        reasons.append("process_exit_code_not_supplied")
+    if "\ufffd" in transcript or "\x00" in transcript:
+        reasons.append("unsupported_or_damaged_text_encoding")
+    status = ("failed" if failure_count or (exit_code is not None and exit_code != 0) else
+              "changing" if changed else "stale" if stale else
+              "ambiguous" if pass_count > 1 else "incomplete" if reasons else "pass-marker-observed")
+    return {
+        "workspace_dir": str(workspace), "log_path": str(log), "input_file_count": len(inputs),
+        "log_sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
+        "encoding": encoding, "modified_epoch": after.st_mtime,
+        "status": status, "reasons": reasons,
+        "pass_marker": pass_marker.strip(), "pass_marker_count": pass_count,
+        "pass_marker_lines": pass_lines, "failure_count": failure_count,
+        "first_failure": failures[0] if failures else None, "failures": failures,
+        "diagnostics_truncated": failure_count > len(failures) or pass_count > len(pass_lines),
+        "exit_code": exit_code, "exit_code_source": "caller" if exit_code is not None else "unknown",
+        "source_newer_than_log": stale, "source_run_provenance_verified": False,
+        "regression_accepted": False,
+        "notes": [
+            "This reader did not run simulation. A marker is transcript evidence, not a full regression pass.",
+            "Use one log per run; independently retain commands, source/test hashes, seed, process completion and expected suite inventory.",
+            "Freshness checks listed input timestamps only; unlisted testbenches, includes, libraries and ROM inputs are not covered.",
+            "Diagnostics cover common ModelSim/Icarus/XSim and FAIL/TIMEOUT forms, not every possible simulator message.",
+        ],
+    }
+
+
 def gowin_read_report(project_file: str, report_path: str, max_chars: int = 40000) -> dict[str, Any]:
     project = _validate_project(project_file)
     max_chars = int(max_chars)
@@ -1623,12 +1984,22 @@ def gowin_read_report(project_file: str, report_path: str, max_chars: int = 4000
 
 
 def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if name == "vivado_inspect_project":
+        return vivado_inspect_project(**arguments)
+    if name == "vivado_timing_summary":
+        return vivado_timing_summary(**arguments)
+    if name == "fpga_simulation_evidence":
+        return fpga_simulation_evidence(**arguments)
+    if VERIFICATION_ONLY:
+        raise ValueError(f"unknown verification tool: {name}")
     if name == "gowin_start_build":
         return gowin_start_build(**arguments)
     if name == "gowin_build_status":
         return gowin_build_status(**arguments)
     if name == "gowin_diagnose_log":
         return gowin_diagnose_log(**arguments)
+    if name == "gowin_simulation_evidence":
+        return gowin_simulation_evidence(**arguments)
     if name == "gowin_environment":
         return gowin_environment()
     if name == "gowin_inspect_project":
